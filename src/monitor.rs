@@ -3,6 +3,7 @@
 //! Runs on a worker thread; the UI only reads the shared state.
 
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -12,9 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::bandwidth::BandwidthHistory;
 use crate::config::{self, Config, Target};
 use crate::history::{History, Sample};
+use crate::icmp::{self, EchoClient};
 use crate::notification;
 
-/// Hide the console window spawned by `ping`/`arp` (CREATE_NO_WINDOW).
+/// Hide the console window spawned by `arp` (CREATE_NO_WINDOW).
 const NO_WINDOW: u32 = 0x0800_0000;
 
 /// Intervals auto mode walks between, fastest first. Idle sits on the last
@@ -160,6 +162,7 @@ fn worker(shared: Shared, cfg: Config) {
     // Round-robin cursor and whether the current pass has seen any drop.
     let mut next_target = 0usize;
     let mut round_had_loss = false;
+    let mut echo_client = None;
 
     loop {
         // Snapshot the mutable bits under the lock, then release it for the
@@ -194,7 +197,7 @@ fn worker(shared: Shared, cfg: Config) {
         next_target %= targets.len();
         let target = &targets[next_target];
         let started = Instant::now();
-        let latency = ping(&target.ip, cfg.timeout_ms);
+        let latency = ping(&mut echo_client, &target.ip, cfg.timeout_ms);
         let sample = Sample {
             t: now_ms(),
             v: std::iter::once((target.name.clone(), latency)).collect(),
@@ -336,31 +339,20 @@ fn evaluate_alerts(
 }
 
 /// Ping one host once. Returns the latency in ms, or `None` on drop/timeout.
-fn ping(ip: &str, timeout_ms: u32) -> Option<u32> {
-    let out = Command::new("ping")
-        .args(["-n", "1", "-w", &timeout_ms.to_string(), ip])
-        .creation_flags(NO_WINDOW)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    // A real reply has both a `time=NNms` (or `time<1ms`) and a `TTL=` field.
-    if !text.contains("TTL=") && !text.contains("ttl=") {
-        return None;
+fn ping(client: &mut Option<EchoClient>, ip: &str, timeout_ms: u32) -> Option<u32> {
+    let result = (|| {
+        if client.is_none() {
+            *client = Some(EchoClient::new()?);
+        }
+        client.as_mut().unwrap().ping_host(ip, timeout_ms)
+    })();
+    match result {
+        Ok(latency) => latency,
+        Err(error) => {
+            eprintln!("failed to ping {ip}: {error}");
+            None
+        }
     }
-    parse_latency(&text)
-}
-
-/// Extract the latency from a `time=12ms` / `time<1ms` fragment.
-fn parse_latency(text: &str) -> Option<u32> {
-    let idx = text.find("time").or_else(|| text.find("TIME"))?;
-    let rest = &text[idx + 4..];
-    let rest = rest.strip_prefix('=').or_else(|| rest.strip_prefix('<'))?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        // `time<1ms` with the `<` consumed leaves the digit; empty means no match.
-        return None;
-    }
-    digits.parse().ok()
 }
 
 fn norm_mac(s: &str) -> String {
@@ -386,10 +378,25 @@ pub fn resolve_mac_for_ip(ip: &str, timeout_ms: u32) -> Option<String> {
     if !is_ipv4(ip) {
         return None;
     }
-    let _ = Command::new("ping")
-        .args(["-n", "1", "-w", &timeout_ms.to_string(), ip])
-        .creation_flags(NO_WINDOW)
-        .output();
+    prime_then_lookup(
+        ip,
+        || EchoClient::new()?.ping_host(ip, timeout_ms),
+        || lookup_mac_for_ip(ip),
+    )
+}
+
+fn prime_then_lookup<T>(
+    ip: &str,
+    prime: impl FnOnce() -> Result<Option<u32>, icmp::Error>,
+    lookup: impl FnOnce() -> T,
+) -> T {
+    if let Err(error) = prime() {
+        eprintln!("failed to prime ARP for {ip}: {error}");
+    }
+    lookup()
+}
+
+fn lookup_mac_for_ip(ip: &str) -> Option<String> {
     let out = Command::new("arp")
         .arg("-a")
         .creation_flags(NO_WINDOW)
@@ -443,22 +450,66 @@ fn is_mac(s: &str) -> bool {
 
 /// Ping every address in the local /24 to repopulate the ARP table.
 fn sweep_subnet(sample_ip: &str) {
-    let Some(base) = sample_ip.rsplit_once('.').map(|(b, _)| b) else {
-        return;
+    let ip = match sample_ip.parse::<Ipv4Addr>() {
+        Ok(ip) => ip.octets(),
+        Err(error) => {
+            eprintln!("invalid discovery IPv4 address {sample_ip}: {error}");
+            return;
+        }
     };
-    let mut handles = Vec::new();
-    for i in 1..=254 {
-        let target = format!("{base}.{i}");
-        handles.push(thread::spawn(move || {
-            let _ = Command::new("ping")
-                .args(["-n", "1", "-w", "200", &target])
-                .creation_flags(NO_WINDOW)
-                .output();
-        }));
+    if let Err(error) = sweep_with(
+        [ip[0], ip[1], ip[2]],
+        &EchoClient::new,
+        &EchoClient::ping_ipv4,
+    ) {
+        eprintln!("subnet discovery incomplete: {error}");
     }
-    for h in handles {
-        let _ = h.join();
-    }
+}
+
+fn sweep_with<C>(
+    base: [u8; 3],
+    create: &(impl Fn() -> Result<C, icmp::Error> + Sync),
+    probe: &(impl Fn(&mut C, Ipv4Addr, u32) -> Result<Option<u32>, icmp::Error> + Sync),
+) -> Result<(), String> {
+    const WORKERS: usize = 16;
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(WORKERS);
+        let mut errors = Vec::new();
+        for worker in 0..WORKERS {
+            let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                let mut client = create().map_err(|error| error.to_string())?;
+                let mut failures = 0;
+                let mut first_error = None;
+                for suffix in ((worker + 1)..=254).step_by(WORKERS) {
+                    let ip = Ipv4Addr::new(base[0], base[1], base[2], suffix as u8);
+                    if let Err(error) = probe(&mut client, ip, 200) {
+                        failures += 1;
+                        first_error.get_or_insert_with(|| error.to_string());
+                    }
+                }
+                match first_error {
+                    Some(error) => Err(format!("{failures} probe failures: {error}")),
+                    None => Ok(()),
+                }
+            });
+            match spawned {
+                Ok(handle) => handles.push((worker, handle)),
+                Err(error) => errors.push(format!("worker {worker} could not start: {error}")),
+            }
+        }
+        for (worker, handle) in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => errors.push(format!("worker {worker}: {error}")),
+                Err(_) => errors.push(format!("worker {worker} panicked")),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    })
 }
 
 /// Keep MAC-pinned targets pointed at the right IP.
@@ -491,10 +542,134 @@ fn resolve_macs(targets: &mut [Target], _timeout_ms: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AUTO_BACKOFF_RUN, AUTO_LADDER, AutoInterval, evaluate_alerts, target_loss};
+    use super::{
+        AUTO_BACKOFF_RUN, AUTO_LADDER, AutoInterval, evaluate_alerts, prime_then_lookup,
+        sweep_with, target_loss,
+    };
     use crate::config::Target;
     use crate::history::{History, Sample};
+    use crate::icmp;
     use std::collections::{BTreeMap, HashSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn icmp_discovery_covers_subnet_once_with_bounded_reused_clients() {
+        struct Client<'a> {
+            calls: usize,
+            finished: &'a Mutex<Vec<usize>>,
+        }
+        impl Drop for Client<'_> {
+            fn drop(&mut self) {
+                self.finished.lock().unwrap().push(self.calls);
+            }
+        }
+
+        let created = AtomicUsize::new(0);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let addresses = Mutex::new(Vec::new());
+        let finished = Mutex::new(Vec::new());
+        sweep_with(
+            [192, 0, 2],
+            &|| {
+                created.fetch_add(1, Ordering::SeqCst);
+                Ok(Client {
+                    calls: 0,
+                    finished: &finished,
+                })
+            },
+            &|client, ip, timeout| {
+                assert_eq!(timeout, 200);
+                client.calls += 1;
+                let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(concurrent, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+                addresses.lock().unwrap().push(ip.octets());
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(None)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(created.load(Ordering::SeqCst), 16);
+        assert!((1..=16).contains(&peak.load(Ordering::SeqCst)));
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        let mut addresses = addresses.into_inner().unwrap();
+        addresses.sort();
+        let expected: Vec<_> = (1..=254).map(|suffix| [192, 0, 2, suffix]).collect();
+        assert_eq!(addresses, expected);
+        let finished = finished.into_inner().unwrap();
+        assert_eq!(finished.len(), 16);
+        assert!(finished.iter().all(|calls| matches!(calls, 15 | 16)));
+        assert_eq!(finished.iter().sum::<usize>(), 254);
+    }
+
+    #[test]
+    fn icmp_discovery_reports_api_failures_and_still_attempts_remaining_addresses() {
+        let attempts = AtomicUsize::new(0);
+        let result = sweep_with([192, 0, 2], &|| Ok(()), &|_, ip, _| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            if ip.octets()[3] == 1 {
+                Err(icmp::Error::Native {
+                    operation: "test probe",
+                    code: 87,
+                })
+            } else {
+                Ok(None)
+            }
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 254);
+        assert!(result.unwrap_err().contains("1 probe failures"));
+    }
+
+    #[test]
+    fn icmp_discovery_reports_client_creation_failure() {
+        let result = sweep_with(
+            [192, 0, 2],
+            &|| {
+                Err::<(), _>(icmp::Error::Native {
+                    operation: "test create",
+                    code: 8,
+                })
+            },
+            &|_, _, _| panic!("must not probe without a client"),
+        );
+        assert!(result.unwrap_err().contains("test create"));
+    }
+
+    #[test]
+    fn icmp_discovery_reports_worker_panics_without_unwinding_monitor() {
+        let result = sweep_with([192, 0, 2], &|| Ok(()), &|_, _, _| {
+            panic!("simulated probe panic")
+        });
+        assert!(result.unwrap_err().contains("panicked"));
+    }
+
+    #[test]
+    fn icmp_priming_always_proceeds_to_arp_lookup() {
+        for priming in [
+            Ok(Some(1)),
+            Ok(None),
+            Err(icmp::Error::Native {
+                operation: "test priming",
+                code: 87,
+            }),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let mac = prime_then_lookup(
+                "192.0.2.1",
+                || priming,
+                || {
+                    calls.set(calls.get() + 1);
+                    Some("00-11-22-33-44-55")
+                },
+            );
+            assert_eq!(mac, Some("00-11-22-33-44-55"));
+            assert_eq!(calls.get(), 1);
+        }
+    }
 
     /// `drops` failures followed by `replies` successes, one second apart,
     /// starting at `now`.

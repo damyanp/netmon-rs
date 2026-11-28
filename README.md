@@ -18,7 +18,10 @@ Built in Rust with [windows-rs](https://github.com/microsoft/windows-rs), using
   backs off through 2 s and 5 s after each run of ten clean rounds. The header
   shows the current pace; a fixed interval can still be chosen instead.
 - **Staggered pings** — targets are pinged one at a time, round-robin, spread
-  evenly across the interval rather than all at once.
+  evenly across the interval rather than all at once. Echo requests use native
+  Windows IPv4 ICMP, without launching `ping.exe`. Hostnames resolve afresh for
+  each sample using the first IPv4 answer; IPv6-only hosts are not supported.
+  Replies below 1 ms are recorded as 1 ms.
 - **Time-weighted packet loss** — loss % weights each sample by the time it
   stands for, so an outage sampled at 1 s doesn't outweigh the healthy stretches
   sampled at 10 s around it.
@@ -36,6 +39,11 @@ Built in Rust with [windows-rs](https://github.com/microsoft/windows-rs), using
 - **Target editor** — full-detail form for each target. Optionally pin a target
   to a MAC address so it self-heals to the right IP via the ARP table, with a
   **Resolve** button that looks up the MAC for the entered host.
+- **Bounded LAN discovery** — missing pinned MACs can trigger automatic /24
+  discovery with at most 16 concurrent native probes. Discovery still blocks
+  monitoring: 254 addresses at a 200 ms timeout can take roughly 3.2 s plus the
+  existing 2.5 s post-scan wait and overhead. ARP table reads still use `arp.exe`;
+  the Resolve button primes ARP even when the host does not answer ICMP.
 - **Clean startup** — history is cleared on launch, so you never see stale
   pre-run loss.
 

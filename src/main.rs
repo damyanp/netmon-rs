@@ -4,6 +4,7 @@ mod bandwidth;
 mod config;
 mod device;
 mod history;
+mod icmp;
 mod monitor;
 mod network_info;
 mod notification;
