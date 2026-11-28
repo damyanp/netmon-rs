@@ -2,13 +2,13 @@
 //! (auto-detected gateway + a couple of internet hosts) and persists everything
 //! — ping interval, display window, bandwidth presentation, and targets — to
 //! `settings.json`.
+//! Defaults query the first active IPv4 gateway through the native adapter API
+//! on each load, before saved targets are applied, falling back to 192.168.1.1.
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-
-/// Hide the console window spawned by `ipconfig` (CREATE_NO_WINDOW).
-const NO_WINDOW: u32 = 0x0800_0000;
 
 /// A ping target. `ip` self-heals from the ARP table when `mac` is set. Named
 /// `host` in the config file since it may be a hostname rather than an IP.
@@ -70,9 +70,20 @@ impl Default for Config {
 /// Generic starter targets for a fresh install: the machine's own gateway plus
 /// two well-known internet endpoints. No hardcoded MAC.
 fn default_targets() -> Vec<Target> {
-    let gateway = detect_gateway().unwrap_or_else(|| "192.168.1.1".into());
+    targets_from_gateway(crate::network_info::query_gateway())
+}
+
+fn targets_from_gateway(result: Result<Option<Ipv4Addr>, String>) -> Vec<Target> {
+    let gateway = match result {
+        Ok(Some(gateway)) => gateway,
+        Ok(None) => Ipv4Addr::new(192, 168, 1, 1),
+        Err(error) => {
+            eprintln!("failed to detect default gateway: {error}");
+            Ipv4Addr::new(192, 168, 1, 1)
+        }
+    };
     vec![
-        Target::new("Gateway", &gateway, None),
+        Target::new("Gateway", &gateway.to_string(), None),
         Target::new("Internet (8.8.8.8)", "8.8.8.8", None),
         Target::new("MSFT NCSI", "www.msftconnecttest.com", None),
     ]
@@ -196,38 +207,6 @@ pub fn save_settings(
     }
 }
 
-/// Best-effort default-gateway lookup by parsing `ipconfig` output.
-fn detect_gateway() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("ipconfig")
-        .creation_flags(NO_WINDOW)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if line.contains("Default Gateway")
-            && let Some(value) = line.rsplit(':').next()
-        {
-            let value = value.trim();
-            if is_ipv4(value) {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn is_ipv4(s: &str) -> bool {
-    let mut parts = 0;
-    for octet in s.split('.') {
-        parts += 1;
-        if octet.is_empty() || octet.parse::<u8>().is_err() {
-            return false;
-        }
-    }
-    parts == 4
-}
-
 /// Directory next to the executable, so data files sit beside the app.
 fn data_dir() -> PathBuf {
     std::env::current_exe()
@@ -246,7 +225,48 @@ pub fn history_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, clamp_packet_loss_alert_threshold, default_packet_loss_alert_threshold};
+    use super::*;
+
+    #[test]
+    fn starter_targets_preserve_gateway_fallback_and_internet_hosts() {
+        for (result, expected) in [
+            (Ok(Some(Ipv4Addr::new(192, 0, 2, 1))), "192.0.2.1"),
+            (Ok(None), "192.168.1.1"),
+            (
+                Err("GetAdaptersAddresses failed with error 5".into()),
+                "192.168.1.1",
+            ),
+        ] {
+            let targets = targets_from_gateway(result);
+            let actual: Vec<_> = targets
+                .iter()
+                .map(|target| {
+                    (
+                        target.name.as_str(),
+                        target.ip.as_str(),
+                        target.mac.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                [
+                    ("Gateway", expected, None),
+                    ("Internet (8.8.8.8)", "8.8.8.8", None),
+                    ("MSFT NCSI", "www.msftconnecttest.com", None),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "reads local adapter configuration; does not start network monitoring"]
+    fn native_gateway_defaults() {
+        crate::network_info::query_gateway().expect("native gateway enumeration failed");
+        let cfg = Config::default();
+        assert_eq!(cfg.targets.len(), 3);
+        assert!(cfg.targets[0].ip.parse::<Ipv4Addr>().is_ok());
+    }
 
     #[test]
     fn older_settings_default_the_alert_threshold() {

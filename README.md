@@ -59,6 +59,11 @@ Targets, ping interval, window size, and the alert threshold persist to
 `settings.json` next to the executable. Notification presentation is subject to
 Windows notification permissions and Focus Assist. A fresh install starts with
 your detected gateway plus two well-known internet endpoints.
+Gateway discovery uses the native Windows adapter API, without a subprocess
+or dependency on DHCP lookup. It selects the first IPv4 gateway on an active
+adapter with an IPv4 address in native enumeration order, not by route metric;
+this order may differ from `ipconfig` on machines with multiple adapters.
+If no gateway is available or discovery fails, it falls back to `192.168.1.1`.
 
 ## Requirements
 
