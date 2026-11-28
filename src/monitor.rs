@@ -3,21 +3,25 @@
 //! Runs on a worker thread; the UI only reads the shared state.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::net::Ipv4Addr;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use windows::netioapi::{FreeMibTable, GetIpNetTable2, MIB_IPNET_ROW2, MIB_IPNET_TABLE2};
+use windows::nldef::{
+    NlnsDelay, NlnsPermanent, NlnsProbe, NlnsReachable, NlnsStale, NlnsUnreachable,
+};
+use windows::winerror::{ERROR_NOT_FOUND, NO_ERROR};
+use windows::ws2::{ADDRESS_FAMILY, AF_INET};
 
 use crate::bandwidth::BandwidthHistory;
 use crate::config::{self, Config, Target};
 use crate::history::{History, Sample};
 use crate::icmp::{self, EchoClient};
 use crate::notification;
-
-/// Hide the console window spawned by `arp` (CREATE_NO_WINDOW).
-const NO_WINDOW: u32 = 0x0800_0000;
 
 /// Intervals auto mode walks between, fastest first. Idle sits on the last
 /// rung; a drop snaps straight back to the first.
@@ -166,7 +170,7 @@ fn worker(shared: Shared, cfg: Config) {
 
     loop {
         // Snapshot the mutable bits under the lock, then release it for the
-        // slow ping/arp work.
+        // slow ping/neighbor work.
         let (mut targets, interval_ms, auto_enabled) = {
             let st = shared.lock().unwrap();
             (st.targets.clone(), st.interval_ms, st.auto_interval)
@@ -363,13 +367,104 @@ fn norm_mac(s: &str) -> String {
 }
 
 /// Format a MAC as canonical uppercase dash-separated pairs (e.g. `0C-EF-15-...`).
-fn fmt_mac(s: &str) -> String {
-    let hex = norm_mac(s).to_uppercase();
-    hex.as_bytes()
-        .chunks(2)
-        .filter_map(|c| std::str::from_utf8(c).ok())
+fn fmt_mac(mac: &[u8; 6]) -> String {
+    mac.iter()
+        .map(|byte| format!("{byte:02X}"))
         .collect::<Vec<_>>()
         .join("-")
+}
+
+// Field order defines snapshot-local preference, not a routing decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Neighbor {
+    unreachable: bool,
+    interface_index: u32,
+    ip: Ipv4Addr,
+    mac: [u8; 6],
+}
+
+struct NeighborTable {
+    pointer: NonNull<MIB_IPNET_TABLE2>,
+    free: unsafe fn(*const c_void),
+}
+
+impl Drop for NeighborTable {
+    fn drop(&mut self) {
+        unsafe { (self.free)(self.pointer.as_ptr().cast()) };
+    }
+}
+
+fn read_neighbors() -> Result<Vec<Neighbor>, String> {
+    let mut table = std::ptr::null_mut();
+    let status = unsafe { GetIpNetTable2(ADDRESS_FAMILY(AF_INET as u16), &mut table) };
+    // This API reports Win32 error codes despite the pinned NTSTATUS wrapper.
+    unsafe { neighbors_from_native_result(status.0 as u32, table, FreeMibTable) }
+}
+
+/// On success or ERROR_NOT_FOUND, any non-null table must be an owned native
+/// allocation with NumEntries valid rows, releasable by `free`.
+unsafe fn neighbors_from_native_result(
+    status: u32,
+    table: *mut MIB_IPNET_TABLE2,
+    free: unsafe fn(*const c_void),
+) -> Result<Vec<Neighbor>, String> {
+    if status != NO_ERROR && status != ERROR_NOT_FOUND {
+        return Err(format!("GetIpNetTable2 failed with error {status}"));
+    }
+    let owner = NonNull::new(table).map(|pointer| NeighborTable { pointer, free });
+    if status == ERROR_NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    let owner =
+        owner.ok_or_else(|| "GetIpNetTable2 returned a null table on success".to_string())?;
+    let pointer = owner.pointer.as_ptr();
+    let count = unsafe { std::ptr::addr_of!((*pointer).NumEntries).read() } as usize;
+    count
+        .checked_mul(size_of::<MIB_IPNET_ROW2>())
+        .and_then(|bytes| bytes.checked_add(std::mem::offset_of!(MIB_IPNET_TABLE2, Table)))
+        .filter(|bytes| *bytes <= isize::MAX as usize)
+        .ok_or_else(|| "GetIpNetTable2 returned an oversized neighbor table".to_string())?;
+    // Table is a variable-length trailing array; derive its aligned address
+    // directly, without creating a borrow of the generated one-element array.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*pointer).Table).cast::<MIB_IPNET_ROW2>(),
+            count,
+        )
+    };
+    let mut neighbors: Vec<_> = rows.iter().filter_map(neighbor_from_row).collect();
+    neighbors.sort_unstable();
+    neighbors.dedup();
+    Ok(neighbors)
+}
+
+fn neighbor_from_row(row: &MIB_IPNET_ROW2) -> Option<Neighbor> {
+    if unsafe { row.Address.si_family }.0 as u32 != AF_INET
+        || row.PhysicalAddressLength != 6
+        || ![
+            NlnsUnreachable,
+            NlnsProbe,
+            NlnsDelay,
+            NlnsStale,
+            NlnsReachable,
+            NlnsPermanent,
+        ]
+        .contains(&row.State)
+    {
+        return None;
+    }
+    let mut mac = [0; 6];
+    mac.copy_from_slice(&row.PhysicalAddress[..6]);
+    if mac == [0; 6] {
+        return None;
+    }
+    let bytes = unsafe { row.Address.Ipv4.sin_addr.S_un.S_un_b };
+    Some(Neighbor {
+        unreachable: row.State == NlnsUnreachable || unsafe { row.Anonymous.Flags } & 2 != 0,
+        interface_index: row.InterfaceIndex.0,
+        ip: Ipv4Addr::new(bytes.s_b1, bytes.s_b2, bytes.s_b3, bytes.s_b4),
+        mac,
+    })
 }
 
 /// Look up the MAC for an IP via the ARP table, priming it with a ping first.
@@ -397,43 +492,33 @@ fn prime_then_lookup<T>(
 }
 
 fn lookup_mac_for_ip(ip: &str) -> Option<String> {
-    let out = Command::new("arp")
-        .arg("-a")
-        .creation_flags(NO_WINDOW)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if let (Some(found_ip), Some(mac)) = (tokens.first(), tokens.get(1))
-            && *found_ip == ip
-            && is_mac(mac)
-        {
-            return Some(fmt_mac(mac));
+    match read_neighbors() {
+        Ok(neighbors) => mac_for_ip(&neighbors, ip),
+        Err(error) => {
+            eprintln!("failed to look up MAC for {ip}: {error}");
+            None
         }
     }
-    None
+}
+
+fn mac_for_ip(neighbors: &[Neighbor], ip: &str) -> Option<String> {
+    let ip = ip.parse::<Ipv4Addr>().ok()?;
+    neighbors
+        .iter()
+        .find(|neighbor| neighbor.ip == ip)
+        .map(|neighbor| fmt_mac(&neighbor.mac))
 }
 
 /// Read the OS ARP table into a map of normalized-MAC -> IP.
-fn read_arp_table() -> HashMap<String, String> {
+fn read_arp_table() -> Result<HashMap<String, String>, String> {
+    read_neighbors().map(|neighbors| arp_map(&neighbors))
+}
+
+fn arp_map(neighbors: &[Neighbor]) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Ok(out) = Command::new("arp")
-        .arg("-a")
-        .creation_flags(NO_WINDOW)
-        .output()
-    else {
-        return map;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if let (Some(ip), Some(mac)) = (tokens.first(), tokens.get(1))
-            && is_ipv4(ip)
-            && is_mac(mac)
-        {
-            map.insert(norm_mac(mac), (*ip).to_string());
-        }
+    for neighbor in neighbors {
+        map.entry(norm_mac(&fmt_mac(&neighbor.mac)))
+            .or_insert_with(|| neighbor.ip.to_string());
     }
     map
 }
@@ -441,11 +526,6 @@ fn read_arp_table() -> HashMap<String, String> {
 fn is_ipv4(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
-}
-
-fn is_mac(s: &str) -> bool {
-    let seps = s.contains('-') || s.contains(':');
-    seps && norm_mac(s).len() == 12
 }
 
 /// Ping every address in the local /24 to repopulate the ARP table.
@@ -514,10 +594,23 @@ fn sweep_with<C>(
 
 /// Keep MAC-pinned targets pointed at the right IP.
 fn resolve_macs(targets: &mut [Target], _timeout_ms: u32) {
-    if !targets.iter().any(|t| t.mac.is_some()) {
-        return;
+    if let Err(error) = resolve_macs_with(targets, read_arp_table, |ip| {
+        sweep_subnet(ip);
+        thread::sleep(Duration::from_millis(2500));
+    }) {
+        eprintln!("failed to heal MAC-pinned targets: {error}");
     }
-    let mut arp = read_arp_table();
+}
+
+fn resolve_macs_with(
+    targets: &mut [Target],
+    mut read: impl FnMut() -> Result<HashMap<String, String>, String>,
+    discover: impl FnOnce(&str),
+) -> Result<(), String> {
+    if !targets.iter().any(|t| t.mac.is_some()) {
+        return Ok(());
+    }
+    let mut arp = read()?;
 
     let missing = targets
         .iter()
@@ -525,9 +618,8 @@ fn resolve_macs(targets: &mut [Target], _timeout_ms: u32) {
         .any(|m| !arp.contains_key(&norm_mac(m)));
     if missing && let Some(lan) = targets.iter().find(|t| t.ip.starts_with("192.168.")) {
         let ip = lan.ip.clone();
-        sweep_subnet(&ip);
-        thread::sleep(Duration::from_millis(2500));
-        arp = read_arp_table();
+        discover(&ip);
+        arp = read()?;
     }
 
     for t in targets.iter_mut() {
@@ -538,21 +630,321 @@ fn resolve_macs(targets: &mut [Target], _timeout_ms: u32) {
             t.ip = found.clone();
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_BACKOFF_RUN, AUTO_LADDER, AutoInterval, evaluate_alerts, prime_then_lookup,
-        sweep_with, target_loss,
+        AUTO_BACKOFF_RUN, AUTO_LADDER, AutoInterval, Neighbor, arp_map, evaluate_alerts,
+        mac_for_ip, neighbor_from_row, neighbors_from_native_result, prime_then_lookup,
+        read_neighbors, resolve_macs_with, sweep_with, target_loss,
     };
     use crate::config::Target;
     use crate::history::{History, Sample};
     use crate::icmp;
-    use std::collections::{BTreeMap, HashSet};
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::ffi::c_void;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use windows::ifdef::NET_IFINDEX;
+    use windows::inaddr::{IN_ADDR, IN_ADDR_0, IN_ADDR_0_0};
+    use windows::netioapi::{MIB_IPNET_ROW2, MIB_IPNET_TABLE2};
+    use windows::nldef::{
+        NlnsDelay, NlnsIncomplete, NlnsMaximum, NlnsPermanent, NlnsProbe, NlnsReachable, NlnsStale,
+        NlnsUnreachable,
+    };
+    use windows::winerror::{ERROR_NOT_FOUND, NO_ERROR};
+    use windows::ws2::{ADDRESS_FAMILY, AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_INET};
+
+    fn neighbor_row(ip: [u8; 4], mac: [u8; 6], interface_index: u32) -> MIB_IPNET_ROW2 {
+        let mut row = MIB_IPNET_ROW2 {
+            Address: SOCKADDR_INET {
+                Ipv4: SOCKADDR_IN {
+                    sin_family: ADDRESS_FAMILY(AF_INET as u16),
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_un_b: IN_ADDR_0_0 {
+                                s_b1: ip[0],
+                                s_b2: ip[1],
+                                s_b3: ip[2],
+                                s_b4: ip[3],
+                            },
+                        },
+                    },
+                    ..Default::default()
+                },
+            },
+            InterfaceIndex: NET_IFINDEX(interface_index),
+            PhysicalAddressLength: 6,
+            State: NlnsReachable,
+            ..Default::default()
+        };
+        row.PhysicalAddress[..6].copy_from_slice(&mac);
+        row
+    }
+
+    #[repr(C)]
+    struct TestNeighborTable {
+        count: u32,
+        rows: [MIB_IPNET_ROW2; 4],
+    }
+
+    thread_local! {
+        static TABLE_FREES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe fn free_test_table(pointer: *const c_void) {
+        drop(unsafe { Box::from_raw(pointer.cast_mut().cast::<TestNeighborTable>()) });
+        TABLE_FREES.with(|count| count.set(count.get() + 1));
+    }
+
+    fn test_table(rows: &[MIB_IPNET_ROW2]) -> *mut MIB_IPNET_TABLE2 {
+        assert!(rows.len() <= 4);
+        let mut table = Box::new(TestNeighborTable {
+            count: rows.len() as u32,
+            rows: [MIB_IPNET_ROW2::default(); 4],
+        });
+        table.rows[..rows.len()].copy_from_slice(rows);
+        Box::into_raw(table).cast()
+    }
+
+    fn snapshot(rows: &[MIB_IPNET_ROW2]) -> Vec<Neighbor> {
+        unsafe { neighbors_from_native_result(NO_ERROR, test_table(rows), free_test_table) }
+            .unwrap()
+    }
+
+    #[test]
+    fn native_neighbors_decode_and_filter_cache_entries() {
+        let row = neighbor_row([192, 0, 2, 129], [0x0c, 0xef, 0x15, 0, 0xa, 0xff], 8);
+        let neighbors = snapshot(&[row]);
+        assert_eq!(
+            mac_for_ip(&neighbors, "192.0.2.129").as_deref(),
+            Some("0C-EF-15-00-0A-FF")
+        );
+        assert_eq!(arp_map(&neighbors)["0cef15000aff"], "192.0.2.129");
+        assert_eq!(mac_for_ip(&neighbors, "192.0.2.130"), None);
+
+        for state in [
+            NlnsUnreachable,
+            NlnsProbe,
+            NlnsDelay,
+            NlnsStale,
+            NlnsReachable,
+            NlnsPermanent,
+        ] {
+            let changed = MIB_IPNET_ROW2 {
+                State: state,
+                ..row
+            };
+            let neighbor = neighbor_from_row(&changed).unwrap();
+            assert_eq!(neighbor.unreachable, state == NlnsUnreachable);
+        }
+        for state in [NlnsIncomplete, NlnsMaximum, -1] {
+            assert!(
+                neighbor_from_row(&MIB_IPNET_ROW2 {
+                    State: state,
+                    ..row
+                })
+                .is_none()
+            );
+        }
+        for length in [0, 5, 7, 32, 33, u32::MAX] {
+            assert!(
+                neighbor_from_row(&MIB_IPNET_ROW2 {
+                    PhysicalAddressLength: length,
+                    ..row
+                })
+                .is_none()
+            );
+        }
+        let mut changed = row;
+        changed.PhysicalAddress[..6].fill(0);
+        assert!(neighbor_from_row(&changed).is_none());
+        changed = row;
+        changed.Address = SOCKADDR_INET {
+            si_family: ADDRESS_FAMILY(AF_INET6 as u16),
+        };
+        assert!(neighbor_from_row(&changed).is_none());
+        changed = row;
+        changed.Anonymous.Flags = 2;
+        assert!(neighbor_from_row(&changed).unwrap().unreachable);
+        assert!(neighbor_from_row(&neighbor_row([192, 0, 2, 255], [0xff; 6], 8)).is_some());
+    }
+
+    #[test]
+    fn native_neighbors_select_duplicates_independently_of_row_order() {
+        let mac = [0, 1, 2, 3, 4, 5];
+        let other_mac = [6, 7, 8, 9, 10, 11];
+        let low = neighbor_row([192, 0, 2, 10], mac, 2);
+        let high = neighbor_row([192, 0, 2, 10], other_mac, 9);
+        let mut unreachable = neighbor_row([192, 0, 2, 2], mac, 1);
+        unreachable.State = NlnsUnreachable;
+        let rows = [low, high, unreachable, low];
+        let neighbors = snapshot(&rows);
+        assert_eq!(neighbors.len(), 3);
+        assert_eq!(
+            mac_for_ip(&neighbors, "192.0.2.10").as_deref(),
+            Some("00-01-02-03-04-05")
+        );
+        assert_eq!(arp_map(&neighbors)["000102030405"], "192.0.2.10");
+        let mut reversed = rows;
+        reversed.reverse();
+        assert_eq!(snapshot(&reversed), neighbors);
+        assert_eq!(
+            arp_map(&snapshot(&[unreachable]))["000102030405"],
+            "192.0.2.2"
+        );
+
+        let lower_ip = neighbor_row([192, 0, 2, 2], mac, 2);
+        assert_eq!(
+            arp_map(&snapshot(&[low, lower_ip]))["000102030405"],
+            "192.0.2.2"
+        );
+        let same_interface = neighbor_row([192, 0, 2, 10], other_mac, 2);
+        assert_eq!(
+            mac_for_ip(&snapshot(&[same_interface, low]), "192.0.2.10").as_deref(),
+            Some("00-01-02-03-04-05")
+        );
+    }
+
+    #[test]
+    fn native_neighbors_distinguish_empty_tables_from_errors_and_release_allocations() {
+        TABLE_FREES.with(|count| count.set(0));
+        assert!(snapshot(&[]).is_empty());
+        let row = neighbor_row([192, 0, 2, 1], [1; 6], 2);
+        let neighbors = snapshot(&[row, row]);
+        assert_eq!(neighbors.len(), 1);
+        assert_eq!(neighbors[0].mac, [1; 6]);
+        assert!(
+            unsafe {
+                neighbors_from_native_result(ERROR_NOT_FOUND, test_table(&[]), free_test_table)
+            }
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            unsafe {
+                neighbors_from_native_result(ERROR_NOT_FOUND, std::ptr::null_mut(), free_test_table)
+            }
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            unsafe {
+                neighbors_from_native_result(NO_ERROR, std::ptr::null_mut(), free_test_table)
+            }
+            .unwrap_err()
+            .contains("null table")
+        );
+        assert!(
+            unsafe { neighbors_from_native_result(8, std::ptr::null_mut(), free_test_table) }
+                .unwrap_err()
+                .contains("GetIpNetTable2 failed with error 8")
+        );
+        TABLE_FREES.with(|count| assert_eq!(count.get(), 3));
+    }
+
+    #[test]
+    #[ignore = "reads the host IPv4 neighbor cache; sends no probes"]
+    fn native_neighbor_cache_read() {
+        let neighbors = read_neighbors().unwrap();
+        assert!(neighbors.windows(2).all(|pair| pair[0] < pair[1]));
+        eprintln!("read {} usable native IPv4 neighbors", neighbors.len());
+    }
+
+    #[test]
+    fn healing_preserves_missing_neighbor_trigger_and_second_snapshot() {
+        let mut targets = vec![Target::new(
+            "Router",
+            "192.168.1.1",
+            Some("00:01:02:03:04:05"),
+        )];
+        let mut reads = 0;
+        resolve_macs_with(
+            &mut targets,
+            || {
+                reads += 1;
+                Ok(if reads == 1 {
+                    HashMap::new()
+                } else {
+                    HashMap::from([("000102030405".into(), "192.168.1.2".into())])
+                })
+            },
+            |ip| assert_eq!(ip, "192.168.1.1"),
+        )
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(targets[0].ip, "192.168.1.2");
+
+        resolve_macs_with(
+            &mut targets,
+            || {
+                Ok(HashMap::from([(
+                    "000102030405".into(),
+                    "192.168.1.3".into(),
+                )]))
+            },
+            |_| panic!("present MAC must not trigger discovery"),
+        )
+        .unwrap();
+        assert_eq!(targets[0].ip, "192.168.1.3");
+
+        targets[0].ip = "10.0.0.1".into();
+        resolve_macs_with(
+            &mut targets,
+            || Ok(HashMap::new()),
+            |_| panic!("missing MAC without a 192.168 target must not trigger discovery"),
+        )
+        .unwrap();
+        assert_eq!(targets[0].ip, "10.0.0.1");
+        targets[0].mac = None;
+        resolve_macs_with(
+            &mut targets,
+            || panic!("no pinned targets must not read neighbors"),
+            |_| panic!("no pinned targets must not trigger discovery"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn healing_skips_discovery_on_read_error_and_never_applies_a_partial_snapshot() {
+        let mut targets = vec![
+            Target::new("Router", "192.168.1.1", Some("00-01-02-03-04-05")),
+            Target::new("Missing", "192.168.1.3", Some("06-07-08-09-0A-0B")),
+        ];
+        let result = resolve_macs_with(
+            &mut targets,
+            || Err("GetIpNetTable2 failed with error 8".into()),
+            |_| panic!("an enumeration error must not trigger discovery"),
+        );
+        assert!(result.unwrap_err().contains("error 8"));
+        assert_eq!(targets[0].ip, "192.168.1.1");
+        assert_eq!(targets[1].ip, "192.168.1.3");
+
+        let mut reads = 0;
+        let result = resolve_macs_with(
+            &mut targets,
+            || {
+                reads += 1;
+                if reads == 1 {
+                    Ok(HashMap::from([(
+                        "000102030405".into(),
+                        "192.168.1.2".into(),
+                    )]))
+                } else {
+                    Err("GetIpNetTable2 failed with error 8".into())
+                }
+            },
+            |ip| assert_eq!(ip, "192.168.1.1"),
+        );
+        assert!(result.unwrap_err().contains("error 8"));
+        assert_eq!(reads, 2);
+        assert_eq!(targets[0].ip, "192.168.1.1");
+        assert_eq!(targets[1].ip, "192.168.1.3");
+    }
 
     #[test]
     fn icmp_discovery_covers_subnet_once_with_bounded_reused_clients() {
@@ -663,10 +1055,17 @@ mod tests {
                 || priming,
                 || {
                     calls.set(calls.get() + 1);
-                    Some("00-11-22-33-44-55")
+                    mac_for_ip(
+                        &snapshot(&[neighbor_row(
+                            [192, 0, 2, 1],
+                            [0, 0x11, 0x22, 0x33, 0x44, 0x55],
+                            2,
+                        )]),
+                        "192.0.2.1",
+                    )
                 },
             );
-            assert_eq!(mac, Some("00-11-22-33-44-55"));
+            assert_eq!(mac.as_deref(), Some("00-11-22-33-44-55"));
             assert_eq!(calls.get(), 1);
         }
     }

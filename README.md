@@ -42,8 +42,16 @@ Built in Rust with [windows-rs](https://github.com/microsoft/windows-rs), using
 - **Bounded LAN discovery** — missing pinned MACs can trigger automatic /24
   discovery with at most 16 concurrent native probes. Discovery still blocks
   monitoring: 254 addresses at a 200 ms timeout can take roughly 3.2 s plus the
-  existing 2.5 s post-scan wait and overhead. ARP table reads still use `arp.exe`;
-  the Resolve button primes ARP even when the host does not answer ICMP.
+  existing 2.5 s post-scan wait and overhead. The Resolve button primes ARP
+  even when the host does not answer ICMP.
+- **Native neighbor lookup** — Resolve and MAC-pinned healing read the Windows
+  IPv4 neighbor cache in-process using `GetIpNetTable2`, without `arp.exe`.
+  Lookup is local-LAN only; incomplete or zero-MAC entries are ignored, while
+  usable cached entries need not have answered ICMP. Duplicates prefer entries
+  not marked unreachable, then the lowest interface index, numeric IP and MAC.
+  This is deterministic but does not determine the routed adapter on overlapping
+  networks. Native read failures are logged and skip healing/discovery for that
+  pass; ordinary missing neighbors still trigger the existing discovery policy.
 - **Clean startup** — history is cleared on launch, so you never see stale
   pre-run loss.
 
