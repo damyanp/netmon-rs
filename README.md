@@ -18,7 +18,10 @@ Built in Rust with [windows-rs](https://github.com/microsoft/windows-rs), using
   backs off through 2 s and 5 s after each run of ten clean rounds. The header
   shows the current pace; a fixed interval can still be chosen instead.
 - **Staggered pings** — targets are pinged one at a time, round-robin, spread
-  evenly across the interval rather than all at once.
+  evenly across the interval rather than all at once. Echo requests use native
+  Windows IPv4 ICMP, without launching `ping.exe`. Hostnames resolve afresh for
+  each sample using the first IPv4 answer; IPv6-only hosts are not supported.
+  Replies below 1 ms are recorded as 1 ms.
 - **Time-weighted packet loss** — loss % weights each sample by the time it
   stands for, so an outage sampled at 1 s doesn't outweigh the healthy stretches
   sampled at 10 s around it.
@@ -36,6 +39,19 @@ Built in Rust with [windows-rs](https://github.com/microsoft/windows-rs), using
 - **Target editor** — full-detail form for each target. Optionally pin a target
   to a MAC address so it self-heals to the right IP via the ARP table, with a
   **Resolve** button that looks up the MAC for the entered host.
+- **Bounded LAN discovery** — missing pinned MACs can trigger automatic /24
+  discovery with at most 16 concurrent native probes. Discovery still blocks
+  monitoring: 254 addresses at a 200 ms timeout can take roughly 3.2 s plus the
+  existing 2.5 s post-scan wait and overhead. The Resolve button primes ARP
+  even when the host does not answer ICMP.
+- **Native neighbor lookup** — Resolve and MAC-pinned healing read the Windows
+  IPv4 neighbor cache in-process using `GetIpNetTable2`, without `arp.exe`.
+  Lookup is local-LAN only; incomplete or zero-MAC entries are ignored, while
+  usable cached entries need not have answered ICMP. Duplicates prefer entries
+  not marked unreachable, then the lowest interface index, numeric IP and MAC.
+  This is deterministic but does not determine the routed adapter on overlapping
+  networks. Native read failures are logged and skip healing/discovery for that
+  pass; ordinary missing neighbors still trigger the existing discovery policy.
 - **Clean startup** — history is cleared on launch, so you never see stale
   pre-run loss.
 
@@ -43,6 +59,11 @@ Targets, ping interval, window size, and the alert threshold persist to
 `settings.json` next to the executable. Notification presentation is subject to
 Windows notification permissions and Focus Assist. A fresh install starts with
 your detected gateway plus two well-known internet endpoints.
+Gateway discovery uses the native Windows adapter API, without a subprocess
+or dependency on DHCP lookup. It selects the first IPv4 gateway on an active
+adapter with an IPv4 address in native enumeration order, not by route metric;
+this order may differ from `ipconfig` on machines with multiple adapters.
+If no gateway is available or discovery fails, it falls back to `192.168.1.1`.
 
 ## Requirements
 
